@@ -11,7 +11,7 @@ Drafts are a starting point. Have a lawyer review them before use.
 | File | Purpose |
 |---|---|
 | `rag.py` | Settings, ingestion, FAISS index, RAG subgraph, uploaded PDFs |
-| `prompts.py` | All five prompts and the two structured output formats |
+| `prompts.py` | All five prompts and the Pydantic models for their JSON output |
 | `agent.py` | State, LLM client, company matching, all agent nodes, main graph |
 | `mcp_server.py` | MCP server with six tools |
 | `app.py` | Streamlit UI |
@@ -114,13 +114,33 @@ flowchart TD
 
 MCP is optional. The app, terminal and evaluation work without it.
 
+### Prompts
+
+All five prompts take a JSON object and return a JSON object. They share one structure, based on
+[How to write professional prompts for production AI systems](https://medium.com/@ahmedaffan72/how-to-write-professional-prompts-for-production-ai-systems-f81dd1244956):
+
+`ROLE → CONTEXT → OBJECTIVE → INPUTS → PROCESSING RULES → QUALITY REQUIREMENTS → OUTPUT FORMAT → EXAMPLE`,
+then the input data and a `FINAL CHECK`.
+
+| Prompt | JSON input | JSON output |
+|---|---|---|
+| `ROUTE` | `request` | `intent`, `target_company`, `reference_company` |
+| `ANSWER` | `question`, `sources` | `status`, `claims` (each with `source_ids`), `missing_information` |
+| `DRAFT_NEW` | `request` | `title`, `sections` |
+| `DRAFT_FROM_SOURCES` | `request`, `sources` | `title`, `sections` |
+| `COMPARE` | `dimension`, both companies and their sources | summaries, `status`, `gap`, `peer_quote`, `recommendation` |
+
+The output section of each prompt is generated from the Pydantic model that validates the answer. Ollama
+gets the same JSON schema. An invalid answer is retried once, then reported as an error. Users never see
+the JSON: the code turns it into readable text.
+
 ### Safeguards in code
 
 A 7B model does not always follow its instructions, so the important rules are also checked in code:
 
 - A gap must quote the peer's filing. If the quote is not there, it is marked "not verified".
 - If the peer has no text about AI, the result is "Not enough evidence" and the model is not asked.
-- Source lists are built from the retrieved passages, so they cannot be made up.
+- Every claim in an answer needs a real source id. Claims without one are left out.
 - Drafts are checked for assumed company facts, copied amounts or dates, and the source company's name.
   These checks match common wording and can miss some cases.
 

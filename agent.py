@@ -58,20 +58,32 @@ class AgentState(TypedDict, total=False):
 # ----------------------------------------------------------------------
 # Local LLM
 # ----------------------------------------------------------------------
-def ask(messages: list, temperature: float = 0.0, schema: type[BaseModel] | None = None):
-    """Call the model. With a schema, Ollama is forced to return matching JSON and the parsed
-    object is returned. A new client per call is cheap and keeps each call's own temperature."""
-    llm = ChatOllama(
-        model=OLLAMA_MODEL, base_url=OLLAMA_BASE_URL, temperature=temperature,
-        num_ctx=8192,  # Ollama's default can be too small, and it drops the overflow silently
-        num_predict=1200, format=schema.model_json_schema() if schema else None,
-    )
-    try:
-        text = llm.invoke(messages).content.strip()
-    except Exception as error:
-        raise RuntimeError(f"Could not get an answer from Ollama at {OLLAMA_BASE_URL}. Check that it is "
-                           f"running and that '{OLLAMA_MODEL}' is pulled. Details: {error}") from error
-    return schema.model_validate_json(text) if schema else text
+class BadModelOutput(RuntimeError):
+    """The model did not return JSON that fits the expected output model."""
+
+
+def ask(prompt: prompts.Prompt, temperature: float = 0.0, **inputs) -> BaseModel:
+    """Send JSON inputs to the model and return its answer as the prompt's output model.
+    Ollama is given the JSON schema, the answer is validated, and one invalid answer is retried."""
+    messages, problem = prompt.messages(**inputs), None
+    for attempt in range(2):
+        llm = ChatOllama(
+            model=OLLAMA_MODEL, base_url=OLLAMA_BASE_URL,
+            temperature=temperature + 0.2 * attempt,  # the same temperature could repeat the same mistake
+            num_ctx=8192,  # Ollama's default can be too small, and it drops the overflow silently
+            num_predict=2000, format=prompt.output.model_json_schema(),
+        )
+        try:
+            text = llm.invoke(messages).content
+        except Exception as error:
+            raise RuntimeError(f"Could not get an answer from Ollama at {OLLAMA_BASE_URL}. Check that it is "
+                               f"running and that '{OLLAMA_MODEL}' is pulled. Details: {error}") from error
+        try:
+            return prompt.output.model_validate_json(text)
+        except ValidationError as error:
+            problem = error
+            log(f"[LLM] invalid {prompt.output.__name__} JSON, attempt {attempt + 1}")
+    raise BadModelOutput("The model did not return a usable answer. Please try again.") from problem
 
 
 # ----------------------------------------------------------------------
@@ -189,28 +201,49 @@ def select_peers(company: str, max_peers: int = 3) -> list[dict]:
 # ----------------------------------------------------------------------
 # Answering and drafting from sources (also used directly by the UI and MCP)
 # ----------------------------------------------------------------------
-def format_sources(chunks: list[dict]) -> str:
-    return "\n\n".join(f"[{i}] {rag.label(c)}\n{c['text']}" for i, c in enumerate(chunks, 1))
+def as_sources(chunks: list[dict]) -> list[dict]:
+    """Chunks as JSON input for a prompt. Line breaks are removed so quotes are easy to copy."""
+    return [{"id": i, "source": rag.label(c), "text": " ".join(c["text"].split())} for i, c in enumerate(chunks, 1)]
 
 
 def answer_from(chunks: list[dict], question: str) -> str:
-    """Grounded answer. The list of cited sources is added by code, so it cannot be made up."""
+    """Grounded answer as text. Citations and the source list are written by code from the claims,
+    and a claim without a real source is left out."""
     if not chunks:
         return prompts.NOT_FOUND
-    answer = ask(prompts.ANSWER.messages(sources=format_sources(chunks), query=question), 0.1)
-    if answer.strip('" ').startswith(prompts.NOT_FOUND.rstrip(".")):
+    reply = ask(prompts.ANSWER, 0.1, question=question, sources=as_sources(chunks))
+    claims = []
+    for claim in reply.claims:
+        ids = sorted({n for n in claim.source_ids if 1 <= n <= len(chunks)})
+        text = re.sub(r"\s*\[\d+\]", "", claim.text).strip()
+        if ids and text:
+            claims.append((text, ids))
+        else:
+            log(f"[Search Agent] left out a claim with no valid source: {claim.text}")
+    if reply.status == "not_found" or not claims:
         return prompts.NOT_FOUND
-    # Drop citations to sources that do not exist
-    answer = re.sub(r"\s*\[(\d+)\]", lambda m: m[0] if 1 <= int(m[1]) <= len(chunks) else "", answer)
-    cited = sorted({int(n) for n in re.findall(r"\[(\d+)\]", answer)})
-    lines = [f"- [{n}] {rag.label(chunks[n - 1])} ({chunks[n - 1]['source_file']})" for n in cited]
-    heading = "Sources:" if cited else "The model cited no source, so check this answer against the retrieved text."
-    return "\n".join([answer, "", heading, *lines]).strip()
+
+    lines = [f"{text} {''.join(f'[{n}]' for n in ids)}" for text, ids in claims]
+    answer = " ".join(lines) if len(lines) < 3 else "\n".join(f"- {line}" for line in lines)
+    if reply.status == "partly_answered" and reply.missing_information.strip():
+        answer += f"\n\nNot covered by the sources: {reply.missing_information.strip()}"
+    cited = sorted({n for _, ids in claims for n in ids})
+    sources = [f"- [{n}] {rag.label(chunks[n - 1])} ({chunks[n - 1]['source_file']})" for n in cited]
+    return "\n".join([answer, "", "Sources:", "", *sources])
+
+
+def draft_text(draft: prompts.Draft) -> str:
+    """The JSON draft as Markdown."""
+    def plain(text: str) -> str:
+        return text.replace("**", "").strip().lstrip("#").strip()
+    parts = [f"### {plain(draft.title)}"]
+    parts += [f"**{plain(s.heading)}**\n\n{plain(s.body)}" for s in draft.sections]
+    return "\n\n".join(parts)
 
 
 def draft_from(chunks: list[dict], request: str) -> str:
     """Draft a disclosure modelled only on the given chunks."""
-    return ask(prompts.DRAFT_FROM_SOURCES.messages(sources=format_sources(chunks), query=request), 0.4)
+    return draft_text(ask(prompts.DRAFT_FROM_SOURCES, 0.4, request=request, sources=as_sources(chunks)))
 
 
 # "[Your Company] relies on ...", "We invest ...": statements of fact about the company
@@ -263,10 +296,10 @@ def manager(state: AgentState) -> dict:
         return {}
     query = state["query"]
     try:
-        route = ask(prompts.ROUTE.messages(query=query), schema=prompts.Route)
-    except ValidationError:
+        route = ask(prompts.ROUTE, request=query)
+    except BadModelOutput:
         log("[Manager] unreadable routing answer, using lookup")
-        route = prompts.Route(intent="lookup")
+        route = prompts.Route(intent="lookup", target_company="", reference_company="")
 
     companies = find_companies(query)
     named = [route.target_company, route.reference_company]
@@ -334,7 +367,7 @@ def drafter(state: AgentState) -> dict:
         if state["intent"] == "draft_adapt":
             request += ("\n(No text from the named company is available. It is not the user's company, "
                         "so do not assume they share an industry.)")
-        draft = ask(prompts.DRAFT_NEW.messages(query=request), 0.4)
+        draft = draft_text(ask(prompts.DRAFT_NEW, 0.4, request=request))
     warnings = check_draft(draft, results)
     review = "Check before use:\n" + "\n".join(f"- {w}" for w in warnings) if warnings else ""
     return {"search_results": results, "draft_output": draft, "warnings": [note] * bool(note) + warnings,
@@ -390,11 +423,10 @@ def compare_dimension(state: AgentState) -> dict:
     target_chunks = rag.retrieve(search_text, company=target, ai_only=True, top_n=3)
     result["sources"] = target_chunks + peer_chunks
     try:
-        finding = ask(prompts.COMPARE.messages(
-            dimension=title, target=target, peer=peer, peer_text=format_sources(peer_chunks),
-            target_text=format_sources(target_chunks) or "(The indexed filings contain no text about AI.)",
-        ), schema=prompts.Finding).model_dump()
-    except ValidationError:
+        finding = ask(prompts.COMPARE, dimension=title,
+                      target_company=target, target_sources=as_sources(target_chunks),
+                      peer_company=peer, peer_sources=as_sources(peer_chunks)).model_dump()
+    except BadModelOutput:
         log(f"[Comparator/{state['dimension']}] unreadable answer")
         return {"gaps_found": [{**result, "status": "insufficient_evidence",
                                 "peer_summary": "The model gave no usable answer for this dimension."}]}
