@@ -1,0 +1,15 @@
+# Python 3.11 or newer
+langgraph>=0.6
+langchain-ollama>=0.4
+mcp>=2.4,<3
+pydantic>=2.12
+
+sentence-transformers>=4.0
+torch>=2.9
+numpy>=2.2
+faiss-cpu>=1.12
+
+pypdf>=5.1
+pdfplumber>=0.11
+
+streamlit>=1.38
